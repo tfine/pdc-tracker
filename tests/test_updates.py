@@ -177,3 +177,18 @@ def test_item_without_period_before_level_is_parsed():
     assert item["level_of_review"] == "Preliminary"
     assert item["title"] == "A mural (Flying Over), 227 Madison Street, Manhattan"
     assert (item["cc_district"], item["community_board"], item["agency"]) == ("1", "3", "HHC")
+
+
+def test_signups_are_gone_but_unsubscribe_works(conn, city):
+    from pdc.web import create_app
+    city[AGENDA] = f"%PDF\n{ONE}"
+    sync(conn)
+    conn.execute("INSERT INTO subscribers (email, unsubscribe_token) VALUES ('a@example.com', 't')")
+    conn.commit()
+    client = create_app().test_client()
+    assert client.post("/alerts/subscribe", data={"email": "b@example.com"}).status_code == 404
+    assert client.get("/alerts/verify/x").status_code == 404
+    for page in ("/", "/projects/agenda_30001"):
+        assert "alerts/subscribe" not in client.get(page).text
+    assert client.get("/alerts/unsubscribe/t").status_code == 302
+    assert conn.execute("SELECT COUNT(*) FROM subscribers").fetchone()[0] == 0
