@@ -13,26 +13,6 @@ def _ensure_api_key():
     resend.api_key = RESEND_API_KEY
 
 
-def send_verification_email(to_email: str, verify_token: str):
-    """Send a verification email to a new subscriber."""
-    _ensure_api_key()
-    # Build verify URL — the actual domain is filled by the caller or
-    # falls back to a relative path the user clicks from the site.
-    verify_url = f"https://pdc.washingtonstreet.group/alerts/verify/{verify_token}"
-    resend.Emails.send({
-        "from": ALERT_FROM_EMAIL,
-        "to": [to_email],
-        "subject": "Verify your PDC Tracker subscription",
-        "html": (
-            "<h2>PDC Tracker — Email Verification</h2>"
-            "<p>Click the link below to verify your email and activate alerts:</p>"
-            f'<p><a href="{verify_url}">Verify my email</a></p>'
-            "<p>If you didn't subscribe, you can ignore this email.</p>"
-            "<p>&mdash; Washington Street Advocacy Group</p>"
-        ),
-    })
-
-
 def send_alert_email(
     to_email: str,
     subject: str,
