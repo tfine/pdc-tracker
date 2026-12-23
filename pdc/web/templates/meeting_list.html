@@ -30,8 +30,8 @@
         <tr>
             <td><a href="{{ url_for('meetings.meeting_detail', meeting_date=m['meeting_date']) }}">{{ m["meeting_date"] }}</a></td>
             <td>{{ m["item_count"] }}</td>
-            <td>{% if m["agenda_pdf_url"] %}<a href="{{ CDN }}/agendas/{{ m['agenda_pdf_url'].split('/')[-1] | urlencode }}" target="_blank">PDF</a>{% endif %}</td>
-            <td>{% if m["minutes_pdf_url"] %}<a href="{{ CDN }}/minutes/{{ m['minutes_pdf_url'].split('/')[-1] | urlencode }}" target="_blank">PDF</a>{% endif %}</td>
+            <td>{% if m["agenda_pdf_url"] %}<a href="{% if m['agenda_archived'] == 0 %}{{ m['agenda_pdf_url'] }}{% else %}{{ CDN }}/agendas/{{ m['agenda_pdf_url'].split('/')[-1] | urlencode }}{% endif %}" target="_blank">PDF</a>{% endif %}</td>
+            <td>{% if m["minutes_pdf_url"] %}<a href="{% if m['minutes_archived'] == 0 %}{{ m['minutes_pdf_url'] }}{% else %}{{ CDN }}/minutes/{{ m['minutes_pdf_url'].split('/')[-1] | urlencode }}{% endif %}" target="_blank">PDF</a>{% endif %}</td>
             <td>{% if m["youtube_url"] %}<a href="{{ m['youtube_url'] }}" target="_blank">Watch</a>{% endif %}</td>
         </tr>
         {% endfor %}

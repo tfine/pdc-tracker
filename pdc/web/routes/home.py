@@ -40,8 +40,14 @@ def index():
                LIMIT 10"""
         ).fetchall()
 
+        last_check = conn.execute(
+            """SELECT MAX(completed_at) AS t FROM sync_log
+               WHERE source = 'agendas' AND status = 'completed'"""
+        ).fetchone()["t"]
+
     return render_template(
         "home.html",
+        last_check=str(last_check)[:10] if last_check else None,
         project_count=project_count,
         meeting_count=meeting_count,
         approved_count=approved_count,

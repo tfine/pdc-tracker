@@ -5,13 +5,15 @@ the full sync pipeline (Socrata APIs, YouTube, etc.).
 """
 
 import sys
-from datetime import datetime
 
 from pdc.db import get_db
+from pdc.sync_log import run_step
 
 
 def check_for_new_agendas():
     from pdc.ingest.agenda_scraper import sync_agendas, sync_minutes
+    from pdc.ingest.agenda_parser import sync_parse_agendas
+    from pdc.transform.matcher import match_agenda_to_api
 
     with get_db() as conn:
         # Snapshot current meeting dates with agendas
@@ -29,16 +31,15 @@ def check_for_new_agendas():
             ).fetchall()
         }
 
-        # Check for new agendas and minutes
-        agenda_result = sync_agendas(conn)
-        minutes_result = sync_minutes(conn)
-
-        # Parse any new agendas
-        if agenda_result["downloaded"] > 0:
-            from pdc.ingest.agenda_parser import sync_parse_agendas
-            from pdc.transform.matcher import match_agenda_to_api
-            sync_parse_agendas(conn)
-            match_agenda_to_api(conn)
+        # Each step runs even if an earlier one failed, so an agenda that was
+        # downloaded but not parsed last time gets another try.
+        steps = [
+            ("agendas", lambda: sync_agendas(conn)),
+            ("agenda_parser", lambda: sync_parse_agendas(conn)),
+            ("matcher", lambda: match_agenda_to_api(conn)),
+            ("minutes", lambda: sync_minutes(conn)),
+        ]
+        failed = [name for name, step in steps if not run_step(conn, name, step)]
 
         # Detect what's new
         new_agendas = {
@@ -87,13 +88,9 @@ def check_for_new_agendas():
         else:
             print("No new agendas or minutes.")
 
-        print(
-            f"Checked: {agenda_result['discovered']} agendas, "
-            f"{minutes_result['discovered']} minutes. "
-            f"New: {agenda_result['downloaded']} agendas, "
-            f"{minutes_result['downloaded']} minutes."
-        )
+    return failed
 
 
 if __name__ == "__main__":
-    check_for_new_agendas()
+    # A non-zero exit is what makes Railway show the run as failed.
+    sys.exit(1 if check_for_new_agendas() else 0)

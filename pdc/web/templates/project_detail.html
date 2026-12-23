@@ -66,7 +66,7 @@
                     <a href="{{ CDN }}/presentations/{{ e['presentation_url'].split('/')[-1] }}" target="_blank">Presentation</a>
                     {% endif %}
                     {% if minutes_by_date.get(e["meeting_date"]) %}
-                    <a href="{{ CDN }}/minutes/{{ minutes_by_date[e['meeting_date']].split('/')[-1] }}" target="_blank">Minutes</a>
+                    <a href="{{ minutes_by_date[e['meeting_date']] }}" target="_blank">Minutes</a>
                     {% endif %}
                 </td>
             </tr>

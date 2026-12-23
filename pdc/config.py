@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -13,7 +14,8 @@ PDF_DIR = DATA_DIR / "pdfs" / "agendas"
 PRESENTATION_PDF_DIR = DATA_DIR / "pdfs" / "presentations"
 
 # Database — PostgreSQL URL or empty for SQLite fallback
-DATABASE_URL = os.getenv("DATABASE_URL", "")
+# Some providers hand out the legacy "postgres://" scheme.
+DATABASE_URL = re.sub(r"^postgres://", "postgresql://", os.getenv("DATABASE_URL", ""))
 
 # Flask
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
@@ -21,6 +23,10 @@ SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
 # Email alerts via Resend
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
 ALERT_FROM_EMAIL = os.getenv("ALERT_FROM_EMAIL", "tfine@washingtonstreet.group")
+
+# Alert emails go out only when this is switched on. Turn it on after the
+# scheduled syncs have caught up, so a backlog isn't mailed to subscribers.
+SEND_ALERTS = os.getenv("PDC_SEND_ALERTS", "").lower() in ("1", "true", "yes")
 
 # DigitalOcean Spaces CDN
 DO_SPACES_CDN = os.getenv(

@@ -1,6 +1,9 @@
+import hashlib
 import re
 import sqlite3
+from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -16,139 +19,159 @@ _BROWSER_HEADERS = {
 }
 
 
-def discover_agenda_urls() -> list[dict]:
-    """Scrape PDC pages for agenda PDF links."""
-    pages = [PAST_AGENDAS_URL, CURRENT_MEETINGS_URL]
-    agendas = []
-    seen_urls = set()
+# Agendas are often revised after posting, so keep re-downloading one until this
+# many days after its meeting.
+REVISION_WINDOW_DAYS = 21
 
-    for page_url in pages:
+
+def _parse_meeting_date(filename: str) -> str | None:
+    """Date from a filename: M-DD-YY, M_DD_YY, MM-DD-YYYY or YYYYMMDD."""
+    if match := re.search(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)", filename):
+        y, m, d = (int(g) for g in match.groups())
+    elif match := re.search(r"(?<!\d)(\d{1,2})[-_](\d{1,2})[-_](\d{4}|\d{2})(?!\d)", filename):
+        m, d, y = (int(g) for g in match.groups())
+    else:
+        return None
+    try:
+        return date(y if y > 99 else 2000 + y, m, d).isoformat()
+    except ValueError:
+        return None
+
+
+def _discover_pdfs(wanted) -> tuple[list[dict], list[str]]:
+    """Scrape the PDC meeting pages for PDF links whose lowercased href passes
+    `wanted`. Returns (documents, problems); a page that can't be read is a
+    problem, never silently an empty list.
+    """
+    docs, problems, seen_urls = [], [], set()
+    for page_url in (PAST_AGENDAS_URL, CURRENT_MEETINGS_URL):
         try:
             resp = httpx.get(page_url, timeout=30, follow_redirects=True, headers=_BROWSER_HEADERS)
             resp.raise_for_status()
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            problems.append(f"could not read {page_url}: {exc!r}")
             continue
-        soup = BeautifulSoup(resp.text, "lxml")
 
-        for link in soup.find_all("a", href=True):
-            href = link["href"]
-            if "agenda" in href.lower() and href.endswith(".pdf"):
-                url = href if href.startswith("http") else f"https://www.nyc.gov{href}"
-                if url in seen_urls:
-                    continue
-                seen_urls.add(url)
-                # Try to extract date from filename
-                # Patterns: M-DD-YY, MM-DD-YY, M-DD-YYYY
-                date_match = re.search(r"(\d{1,2})-(\d{1,2})-(\d{2,4})", Path(url).stem)
-                meeting_date = None
-                if date_match:
-                    m, d, y = date_match.groups()
-                    year = int(y) if len(y) == 4 else 2000 + int(y)
-                    meeting_date = f"{year}-{int(m):02d}-{int(d):02d}"
+        for link in BeautifulSoup(resp.text, "lxml").find_all("a", href=True):
+            url = urljoin(page_url, link["href"].strip())
+            path = urlsplit(url).path.lower()
+            if not path.endswith(".pdf") or not wanted(path) or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            filename = Path(urlsplit(url).path).name
+            # A few old files on the past-meetings page have typos for dates;
+            # an undated file among the current ones needs attention.
+            if page_url == CURRENT_MEETINGS_URL and not _parse_meeting_date(filename):
+                problems.append(f"no meeting date in filename {filename}")
+            docs.append({
+                "url": url,
+                "meeting_date": _parse_meeting_date(filename),
+                "filename": filename,
+            })
 
-                agendas.append({
-                    "url": url,
-                    "meeting_date": meeting_date,
-                    "filename": Path(url).name,
-                })
-
-    return agendas
+    if not docs and not problems:
+        problems.append("no matching PDF links found; the city may have changed its pages")
+    return docs, problems
 
 
-def download_agenda(url: str, dest_dir: Path | None = None) -> Path:
-    """Download an agenda PDF, return the local path."""
-    dest = (dest_dir or PDF_DIR) / Path(url).name
-    if dest.exists():
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def discover_agenda_urls() -> tuple[list[dict], list[str]]:
+    """Scrape PDC pages for agenda PDF links."""
+    return _discover_pdfs(lambda path: "agenda" in Path(path).name)
+
+
+def discover_minutes_urls() -> tuple[list[dict], list[str]]:
+    """Scrape PDC pages for minutes/certificates PDF links."""
+    return _discover_pdfs(
+        lambda path: "minute" in Path(path).name or "cert" in Path(path).name
+    )
+
+
+def fetch_pdf(url: str) -> bytes:
     resp = httpx.get(url, timeout=60, follow_redirects=True, headers=_BROWSER_HEADERS)
     resp.raise_for_status()
-    dest.write_bytes(resp.content)
-    return dest
+    if not resp.content.lstrip().startswith(b"%PDF"):
+        raise httpx.HTTPError(f"not a PDF: {url}")
+    return resp.content
+
+
+def _archive(path: Path, key: str, problems: list[str]) -> int:
+    """Copy a PDF to our archive. Returns 1 if it is there, else 0."""
+    from pdc.storage import archive_pdf
+    try:
+        return int(archive_pdf(path, key))
+    except Exception as exc:
+        problems.append(f"could not archive {path.name}: {exc!r}")
+        return 0
 
 
 def sync_agendas(conn: sqlite3.Connection) -> dict:
-    """Discover and download all agenda PDFs, update meetings table."""
-    agendas = discover_agenda_urls()
-    downloaded = 0
-    for agenda in agendas:
-        meeting_date = agenda["meeting_date"]
-        url = agenda["url"]
-        if not meeting_date:
-            continue
+    """Download new and revised agenda PDFs, update the meetings table."""
+    agendas, problems = discover_agenda_urls()
+    downloaded = revised = 0
+    window_start = (date.today() - timedelta(days=REVISION_WINDOW_DAYS)).isoformat()
 
-        # Check if we already have this agenda
+    # One agenda per meeting; where a revision is posted beside the original,
+    # use the revision.
+    by_date = {}
+    for agenda in agendas:
+        d = agenda["meeting_date"]
+        if not d:
+            continue
+        if d not in by_date or re.search(r"revis|amend|updat", agenda["filename"], re.I):
+            by_date[d] = agenda
+
+    for meeting_date, agenda in by_date.items():
+        url = agenda["url"]
         existing = conn.execute(
-            "SELECT agenda_fetched_at FROM meetings WHERE meeting_date = ?",
+            "SELECT agenda_fetched_at, agenda_sha256 FROM meetings WHERE meeting_date = ?",
             (meeting_date,),
         ).fetchone()
-        if existing and existing["agenda_fetched_at"]:
+        already = existing and existing["agenda_fetched_at"]
+        if already and meeting_date < window_start:
             continue
 
         try:
-            path = download_agenda(url)
-            conn.execute(
-                """INSERT INTO meetings (meeting_date, agenda_pdf_url, agenda_fetched_at)
-                VALUES (?, ?, datetime('now'))
-                ON CONFLICT(meeting_date) DO UPDATE SET
-                    agenda_pdf_url = excluded.agenda_pdf_url,
-                    agenda_fetched_at = excluded.agenda_fetched_at""",
-                (meeting_date, url),
-            )
+            content = fetch_pdf(url)
+        except httpx.HTTPError as exc:
+            problems.append(f"could not download {url}: {exc!r}")
+            continue
+        digest = hashlib.sha256(content).hexdigest()
+        if already and existing["agenda_sha256"] == digest:
+            continue
+
+        PDF_DIR.mkdir(parents=True, exist_ok=True)
+        path = PDF_DIR / agenda["filename"]
+        path.write_bytes(content)
+        # The plain name always holds the current agenda; the versions folder
+        # keeps each one, since the city overwrites its own copy.
+        archived = _archive(path, f"agendas/{path.name}", problems)
+        if archived:
+            _archive(path, f"agendas/versions/{meeting_date}-{digest[:8]}.pdf", problems)
+
+        conn.execute(
+            """INSERT INTO meetings
+                (meeting_date, agenda_pdf_url, agenda_fetched_at, agenda_sha256, agenda_archived)
+            VALUES (?, ?, datetime('now'), ?, ?)
+            ON CONFLICT(meeting_date) DO UPDATE SET
+                agenda_pdf_url = excluded.agenda_pdf_url,
+                agenda_fetched_at = excluded.agenda_fetched_at,
+                agenda_sha256 = excluded.agenda_sha256,
+                agenda_archived = excluded.agenda_archived""",
+            (meeting_date, url, digest, archived),
+        )
+        conn.commit()
+        if already:
+            revised += 1
+        else:
             downloaded += 1
-        except httpx.HTTPError:
-            continue
 
-    conn.commit()
-    return {"source": "agendas", "discovered": len(agendas), "downloaded": downloaded}
-
-
-def discover_minutes_urls() -> list[dict]:
-    """Scrape both PDC meetings pages for minutes/certificates PDF links."""
-    pages = [PAST_AGENDAS_URL, CURRENT_MEETINGS_URL]
-    minutes = []
-    seen_urls = set()
-
-    for page_url in pages:
-        try:
-            resp = httpx.get(page_url, timeout=30, follow_redirects=True, headers=_BROWSER_HEADERS)
-            resp.raise_for_status()
-        except httpx.HTTPError:
-            continue
-        soup = BeautifulSoup(resp.text, "lxml")
-
-        for link in soup.find_all("a", href=True):
-            href = link["href"]
-            lower = href.lower()
-            # Match minutes/certificates PDFs — various naming conventions
-            if not href.endswith(".pdf"):
-                continue
-            if not ("minute" in lower or "cert" in lower):
-                continue
-            url = href if href.startswith("http") else f"https://www.nyc.gov{href}"
-            if url in seen_urls:
-                continue
-            seen_urls.add(url)
-
-            date_match = re.search(r"(\d{1,2})-(\d{1,2})-(\d{2,4})", Path(url).stem)
-            meeting_date = None
-            if date_match:
-                m, d, y = date_match.groups()
-                year = int(y) if len(y) == 4 else 2000 + int(y)
-                meeting_date = f"{year}-{int(m):02d}-{int(d):02d}"
-
-            minutes.append({
-                "url": url,
-                "meeting_date": meeting_date,
-                "filename": Path(url).name,
-            })
-
-    return minutes
+    return {"source": "agendas", "discovered": len(agendas), "downloaded": downloaded,
+            "revised": revised, "problems": problems}
 
 
 def sync_minutes(conn: sqlite3.Connection) -> dict:
-    """Discover and download minutes/certificates PDFs, update meetings table."""
-    all_minutes = discover_minutes_urls()
+    """Download new minutes/certificates PDFs, update the meetings table."""
+    all_minutes, problems = discover_minutes_urls()
     downloaded = 0
     MINUTES_PDF_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -158,7 +181,6 @@ def sync_minutes(conn: sqlite3.Connection) -> dict:
         if not meeting_date:
             continue
 
-        # Skip if already fetched
         existing = conn.execute(
             "SELECT minutes_fetched_at FROM meetings WHERE meeting_date = ?",
             (meeting_date,),
@@ -166,27 +188,29 @@ def sync_minutes(conn: sqlite3.Connection) -> dict:
         if existing and existing["minutes_fetched_at"]:
             continue
 
+        path = MINUTES_PDF_DIR / item["filename"]
         try:
-            dest = MINUTES_PDF_DIR / item["filename"]
-            if not dest.exists():
-                resp = httpx.get(url, timeout=60, follow_redirects=True, headers=_BROWSER_HEADERS)
-                resp.raise_for_status()
-                dest.write_bytes(resp.content)
-
-            conn.execute(
-                """INSERT INTO meetings (meeting_date, minutes_pdf_url, minutes_fetched_at)
-                VALUES (?, ?, datetime('now'))
-                ON CONFLICT(meeting_date) DO UPDATE SET
-                    minutes_pdf_url = excluded.minutes_pdf_url,
-                    minutes_fetched_at = excluded.minutes_fetched_at""",
-                (meeting_date, url),
-            )
-            downloaded += 1
-        except httpx.HTTPError:
+            path.write_bytes(fetch_pdf(url))
+        except httpx.HTTPError as exc:
+            problems.append(f"could not download {url}: {exc!r}")
             continue
+        archived = _archive(path, f"minutes/{path.name}", problems)
 
-    conn.commit()
-    return {"source": "minutes", "discovered": len(all_minutes), "downloaded": downloaded}
+        conn.execute(
+            """INSERT INTO meetings
+                (meeting_date, minutes_pdf_url, minutes_fetched_at, minutes_archived)
+            VALUES (?, ?, datetime('now'), ?)
+            ON CONFLICT(meeting_date) DO UPDATE SET
+                minutes_pdf_url = excluded.minutes_pdf_url,
+                minutes_fetched_at = excluded.minutes_fetched_at,
+                minutes_archived = excluded.minutes_archived""",
+            (meeting_date, url, archived),
+        )
+        conn.commit()
+        downloaded += 1
+
+    return {"source": "minutes", "discovered": len(all_minutes),
+            "downloaded": downloaded, "problems": problems}
 
 
 def download_presentation(url: str) -> Path | None:

@@ -87,12 +87,14 @@ def sync_monthly_review(conn: sqlite3.Connection, full: bool = False) -> dict:
                     project_type = COALESCE(?, project_type),
                     lead_agency = COALESCE(?, lead_agency),
                     public_private = COALESCE(?, public_private),
-                    last_seen_date = MAX(COALESCE(?, ''), COALESCE(last_seen_date, '')),
+                    last_seen_date = CASE
+                        WHEN COALESCE(?, '') > COALESCE(last_seen_date, '') THEN ?
+                        ELSE last_seen_date END,
                     current_stage = ?,
                     updated_at = datetime('now')
                 WHERE project_id = ?""",
                 (title, borough, project_type, agency, public_private,
-                 meeting_date, level_of_review, project_id),
+                 meeting_date, meeting_date, level_of_review, project_id),
             )
             updated += 1
         else:
@@ -168,12 +170,14 @@ def sync_annual_report(conn: sqlite3.Connection, full: bool = False) -> dict:
                     public_private = COALESCE(?, public_private),
                     final_result = COALESCE(?, final_result),
                     total_review_cycles = COALESCE(?, total_review_cycles),
-                    last_seen_date = MAX(COALESCE(?, ''), COALESCE(last_seen_date, '')),
+                    last_seen_date = CASE
+                        WHEN COALESCE(?, '') > COALESCE(last_seen_date, '') THEN ?
+                        ELSE last_seen_date END,
                     updated_at = datetime('now')
                 WHERE project_id = ?""",
                 (title, borough, project_type, construction_type, lead_agency,
                  secondary_agency, public_private, result, review_cycles,
-                 meeting_date, project_id),
+                 meeting_date, meeting_date, project_id),
             )
             updated += 1
         else:

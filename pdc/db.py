@@ -66,7 +66,11 @@ CREATE TABLE IF NOT EXISTS meetings (
     minutes_fetched_at  TEXT,
     location            TEXT,
     youtube_url         TEXT,
-    notes               TEXT
+    notes               TEXT,
+    agenda_sha256        TEXT,     -- hash of the agenda PDF last downloaded
+    agenda_parsed_sha256 TEXT,     -- hash of the agenda PDF last parsed
+    agenda_archived      INTEGER,  -- 0 = not in our archive, link to the city
+    minutes_archived     INTEGER
 );
 
 -- Public art inventory
@@ -240,6 +244,7 @@ SELECT
     p.total_review_cycles
 FROM projects p
 LEFT JOIN review_events re ON p.project_id = re.project_id
+    AND COALESCE(re.action, '') <> 'Removed from revised agenda'
 GROUP BY p.project_id;
 """
 
@@ -295,7 +300,11 @@ CREATE TABLE IF NOT EXISTS meetings (
     minutes_fetched_at  TEXT,
     location            TEXT,
     youtube_url         TEXT,
-    notes               TEXT
+    notes               TEXT,
+    agenda_sha256        TEXT,     -- hash of the agenda PDF last downloaded
+    agenda_parsed_sha256 TEXT,     -- hash of the agenda PDF last parsed
+    agenda_archived      INTEGER,  -- 0 = not in our archive, link to the city
+    minutes_archived     INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS public_art (
@@ -459,9 +468,19 @@ SELECT
     p.total_review_cycles
 FROM projects p
 LEFT JOIN review_events re ON p.project_id = re.project_id
+    AND COALESCE(re.action, '') <> 'Removed from revised agenda'
 GROUP BY p.project_id, p.title, p.borough, p.project_type, p.lead_agency,
          p.final_result, p.total_review_cycles;
 """
+
+# Columns added to `meetings` after the first release. CREATE TABLE IF NOT
+# EXISTS never alters an existing table, so add them explicitly.
+_MEETINGS_ADDED_COLUMNS = {
+    "agenda_sha256": "TEXT",
+    "agenda_parsed_sha256": "TEXT",
+    "agenda_archived": "INTEGER",
+    "minutes_archived": "INTEGER",
+}
 
 _FTS_INDEX_PG = """
 CREATE INDEX IF NOT EXISTS idx_transcript_fts ON youtube_videos
@@ -714,6 +733,15 @@ _schema_lock = threading.Lock()
 _SCHEMA_LOCK_KEY = 743_929_101
 
 
+def engine_url(url: str) -> str:
+    """Name the driver explicitly.
+
+    SQLAlchemy 2.1 changed what a bare postgresql:// means from psycopg2 to
+    psycopg 3, which this project doesn't install.
+    """
+    return re.sub(r"^postgresql://", "postgresql+psycopg2://", url)
+
+
 def _get_engine():
     global _engine
     if _engine is None:
@@ -726,7 +754,7 @@ def _get_engine():
         if stmt_timeout_ms > 0:
             connect_args["options"] = f"-c statement_timeout={stmt_timeout_ms}"
         _engine = create_engine(
-            DATABASE_URL,
+            engine_url(DATABASE_URL),
             pool_pre_ping=True,
             pool_recycle=300,
             pool_size=int(os.getenv("PG_POOL_SIZE", "5")),
@@ -767,6 +795,10 @@ def ensure_schema():
                 stmt = stmt.strip()
                 if stmt:
                     raw.execute(text(stmt))
+            for col, coltype in _MEETINGS_ADDED_COLUMNS.items():
+                raw.execute(text(
+                    f"ALTER TABLE meetings ADD COLUMN IF NOT EXISTS {col} {coltype}"
+                ))
             raw.execute(text(_VIEW_PG))
             raw.commit()
             # FTS index in its own transaction so a failure here can't
@@ -791,6 +823,14 @@ def init_db(db_path: Path | None = None):
         ensure_schema()
         return _PgConnection(_get_engine().connect())
 
+    # On Railway a missing DATABASE_URL would otherwise mean writing to a
+    # throwaway SQLite file and reporting success.
+    if os.getenv("RAILWAY_ENVIRONMENT_NAME") or os.getenv("RAILWAY_PROJECT_ID"):
+        raise RuntimeError(
+            "DATABASE_URL is not set to a PostgreSQL URL on this Railway service. "
+            "Add it under Variables as a reference to the Postgres service."
+        )
+
     # SQLite path (local dev)
     path = db_path or DB_PATH
     ensure_data_dir()
@@ -799,6 +839,10 @@ def init_db(db_path: Path | None = None):
     raw.execute("PRAGMA journal_mode=WAL")
     raw.execute("PRAGMA foreign_keys=ON")
     raw.executescript(_TABLES_SQLITE)
+    have = {r["name"] for r in raw.execute("PRAGMA table_info(meetings)")}
+    for col, coltype in _MEETINGS_ADDED_COLUMNS.items():
+        if col not in have:
+            raw.execute(f"ALTER TABLE meetings ADD COLUMN {col} {coltype}")
     return _SqliteConnection(raw)
 
 

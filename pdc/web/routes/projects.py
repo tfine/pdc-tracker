@@ -1,7 +1,9 @@
+from urllib.parse import quote
+
 from flask import Blueprint, render_template, request, abort
 
 from pdc.db import get_db
-from pdc.config import STAGE_ORDER
+from pdc.config import DO_SPACES_CDN, STAGE_ORDER
 
 bp = Blueprint("projects", __name__, url_prefix="/projects")
 
@@ -255,10 +257,14 @@ def project_detail(project_id):
         minutes_by_date = {}
         for md in meeting_dates:
             m = conn.execute(
-                "SELECT minutes_pdf_url FROM meetings WHERE meeting_date = ?", (md,)
+                "SELECT minutes_pdf_url, minutes_archived FROM meetings WHERE meeting_date = ?", (md,)
             ).fetchone()
             if m and m["minutes_pdf_url"]:
-                minutes_by_date[md] = m["minutes_pdf_url"]
+                url = m["minutes_pdf_url"]
+                # 0 means our archive has no copy, so link to the city's.
+                minutes_by_date[md] = url if m["minutes_archived"] == 0 else (
+                    f"{DO_SPACES_CDN}/minutes/{quote(url.split('/')[-1])}"
+                )
 
         # Get related projects (deduplicated: prefer most specific link type)
         related_raw = conn.execute(

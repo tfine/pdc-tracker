@@ -193,4 +193,5 @@ def sync_youtube(conn: sqlite3.Connection, include_transcripts: bool = True) -> 
         "videos_found": len(videos),
         "inserted": inserted,
         "transcripts_fetched": transcripts_fetched,
+        "problems": [] if videos else ["no videos returned; YouTube may be blocking this server"],
     }

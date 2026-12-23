@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from pdc.config import DB_PATH
+from pdc.db import engine_url
 
 # Tables in dependency order (parents before children)
 TABLES = [
@@ -41,7 +42,7 @@ def migrate():
     # Connect to both databases
     src = sqlite3.connect(str(DB_PATH))
     src.row_factory = sqlite3.Row
-    engine = create_engine(database_url)
+    engine = create_engine(engine_url(database_url))
 
     # Create PG tables (via our db module)
     from pdc.db import init_db
