@@ -11,12 +11,12 @@ def meeting_list():
     with get_db() as conn:
         meetings = conn.execute(
             """SELECT m.meeting_date, m.agenda_pdf_url, m.minutes_pdf_url,
-                      m.youtube_url,
+                      m.youtube_url, m.agenda_archived, m.minutes_archived,
                       COUNT(re.id) AS item_count
                FROM meetings m
                LEFT JOIN review_events re ON re.meeting_date = m.meeting_date
                GROUP BY m.meeting_date, m.agenda_pdf_url, m.minutes_pdf_url,
-                        m.youtube_url
+                        m.youtube_url, m.agenda_archived, m.minutes_archived
                ORDER BY m.meeting_date DESC"""
         ).fetchall()
 

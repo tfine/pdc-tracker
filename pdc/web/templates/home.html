@@ -57,6 +57,7 @@
 
 <section>
     <h2>Recent Activity</h2>
+    {% if last_check %}<p><small>City agendas last checked {{ last_check }}.</small></p>{% endif %}
     <div class="overflow-auto">
         <table>
             <thead><tr>

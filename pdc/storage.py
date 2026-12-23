@@ -66,6 +66,14 @@ def upload_file(client, local_path: Path, key: str) -> str:
     return f"{DO_SPACES_CDN}/{key}"
 
 
+def archive_pdf(local_path: Path, key: str) -> bool:
+    """Upload one PDF, replacing any older copy. False if no credentials."""
+    if not DO_SPACES_KEY or not DO_SPACES_SECRET:
+        return False
+    upload_file(get_s3_client(), local_path, key)
+    return True
+
+
 def upload_all_pdfs(conn: sqlite3.Connection) -> dict:
     """Upload all agenda and presentation PDFs to DigitalOcean Spaces."""
     client = get_s3_client()

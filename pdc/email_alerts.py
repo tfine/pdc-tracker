@@ -1,8 +1,10 @@
 """Email alerts via Resend API."""
 
+from datetime import date, timedelta
+
 import resend
 
-from pdc.config import RESEND_API_KEY, ALERT_FROM_EMAIL
+from pdc.config import RESEND_API_KEY, ALERT_FROM_EMAIL, SEND_ALERTS
 
 
 def _ensure_api_key():
@@ -58,7 +60,15 @@ def fan_out_alerts(conn, changes: list[dict]):
 
     Each change dict has: trigger_type, project_id, title, borough, meeting_date, detail.
     """
+    # Never announce old meetings as news when a sync catches up on a backlog.
+    cutoff = (date.today() - timedelta(days=60)).isoformat()
+    changes = [
+        c for c in changes if not c.get("meeting_date") or c["meeting_date"] >= cutoff
+    ]
     if not changes:
+        return 0
+    if not SEND_ALERTS:
+        print(f"Alerts are off (PDC_SEND_ALERTS); {len(changes)} changes not mailed.")
         return 0
 
     sent = 0

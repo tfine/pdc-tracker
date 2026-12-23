@@ -1,6 +1,7 @@
 import json
 import re
 import sqlite3
+from datetime import date, timedelta
 from pathlib import Path
 
 import pdfplumber
@@ -15,6 +16,12 @@ ITEM_PATTERN = re.compile(
     r"\.\s*\("      # Period + opening paren for level of review
     r"([^)]+)"      # Level of review
     r"\)\s*"         # Closing paren
+)
+
+# The city sometimes forgets the period before the level of review.
+ITEM_PATTERN_NO_PERIOD = re.compile(
+    r"(\d{5}):\s+(.+?)\s*"
+    r"\(((?:Amended\s+)?(?:Conceptual|Preliminary|Final)[^)]*)\)\s*"
 )
 
 # CC/CB pattern: (CC XX, CB YY) or (CC XX/YY, CB ZZ)
@@ -90,7 +97,7 @@ def parse_agenda_text(text: str, meeting_date: str | None = None) -> list[dict]:
                 break
 
         # Try to match an agenda item
-        match = ITEM_PATTERN.search(line)
+        match = ITEM_PATTERN.search(line) or ITEM_PATTERN_NO_PERIOD.search(line)
         if not match:
             continue
 
@@ -143,14 +150,20 @@ def parse_agenda_pdf(pdf_path: Path, meeting_date: str | None = None) -> list[di
     return parse_agenda_text(text, meeting_date)
 
 
+REMOVED = "Removed from revised agenda"
+
+
 def ingest_parsed_items(conn: sqlite3.Connection, items: list[dict]) -> dict:
-    """Insert parsed agenda items into review_events and enrich projects."""
-    inserted = 0
+    """Write one agenda's items to review_events and enrich projects.
+
+    Safe to repeat with a revised agenda: known items are updated, and items no
+    longer listed are kept but marked as removed.
+    """
+    inserted = updated = removed = 0
+    items = [i for i in items if i["meeting_date"]]
     for item in items:
         cert = item["certificate_number"]
         meeting_date = item["meeting_date"]
-        if not meeting_date:
-            continue
 
         # Try to find matching project by certificate number
         row = conn.execute(
@@ -163,9 +176,11 @@ def ingest_parsed_items(conn: sqlite3.Connection, items: list[dict]) -> dict:
         if not project_id:
             project_id = f"agenda_{cert}"
             conn.execute(
-                """INSERT OR IGNORE INTO projects (project_id, title, borough)
-                VALUES (?, ?, NULL)""",
-                (project_id, item["title"]),
+                """INSERT OR IGNORE INTO projects
+                    (project_id, title, borough, first_seen_date, last_seen_date, current_stage)
+                VALUES (?, ?, NULL, ?, ?, ?)""",
+                (project_id, item["title"], meeting_date, meeting_date,
+                 item["level_of_review"]),
             )
 
         # Update project with CC/CB info from agenda
@@ -178,7 +193,24 @@ def ingest_parsed_items(conn: sqlite3.Connection, items: list[dict]) -> dict:
                 (item["cc_district"], item["community_board"], project_id),
             )
 
-        # Insert review event
+        known = conn.execute(
+            """SELECT id FROM review_events
+               WHERE certificate_number = ? AND meeting_date = ?
+                 AND data_source = 'agenda_pdf'""",
+            (cert, meeting_date),
+        ).fetchone()
+        if known:
+            conn.execute(
+                """UPDATE review_events SET
+                    level_of_review = ?, agenda_section = ?, scheduled_time = ?,
+                    action = NULL, raw_data = ?
+                WHERE id = ?""",
+                (item["level_of_review"], item["agenda_section"],
+                 item["scheduled_time"], json.dumps(item), known["id"]),
+            )
+            updated += 1
+            continue
+
         conn.execute(
             """INSERT OR IGNORE INTO review_events
                 (project_id, certificate_number, meeting_date, level_of_review,
@@ -189,42 +221,81 @@ def ingest_parsed_items(conn: sqlite3.Connection, items: list[dict]) -> dict:
         )
         inserted += 1
 
+    listed = {(i["meeting_date"], i["certificate_number"]) for i in items}
+    for meeting_date in {d for d, _ in listed}:
+        rows = conn.execute(
+            """SELECT id, certificate_number FROM review_events
+               WHERE meeting_date = ? AND data_source = 'agenda_pdf'
+                 AND COALESCE(action, '') <> ?""",
+            (meeting_date, REMOVED),
+        ).fetchall()
+        for row in rows:
+            if (meeting_date, row["certificate_number"]) not in listed:
+                conn.execute(
+                    "UPDATE review_events SET action = ? WHERE id = ?", (REMOVED, row["id"])
+                )
+                removed += 1
+
     conn.commit()
-    return {"inserted": inserted}
+    return {"inserted": inserted, "updated": updated, "removed": removed}
 
 
 def sync_parse_agendas(conn: sqlite3.Connection) -> dict:
-    """Parse all downloaded agenda PDFs that haven't been parsed yet."""
+    """Parse agenda PDFs that are new, revised, or failed to parse last time."""
+    from pdc.ingest.agenda_scraper import fetch_pdf
+
     total_items = 0
     pdfs_parsed = 0
+    problems = []
+    # Stop retrying an unreadable agenda eventually, or every run fails forever.
+    retry_since = (date.today() - timedelta(days=180)).isoformat()
 
-    # Get meetings with downloaded agendas
     rows = conn.execute(
-        "SELECT meeting_date, agenda_pdf_url FROM meetings WHERE agenda_fetched_at IS NOT NULL"
+        """SELECT meeting_date, agenda_pdf_url, agenda_sha256, agenda_parsed_sha256
+           FROM meetings WHERE agenda_fetched_at IS NOT NULL AND agenda_pdf_url IS NOT NULL"""
     ).fetchall()
 
     for row in rows:
         meeting_date = row["meeting_date"]
         url = row["agenda_pdf_url"]
-        if not url:
-            continue
+        digest = row["agenda_sha256"]
 
-        # Check if we already have agenda_pdf events for this date
-        existing = conn.execute(
-            "SELECT COUNT(*) as cnt FROM review_events WHERE meeting_date = ? AND data_source = 'agenda_pdf'",
-            (meeting_date,),
-        ).fetchone()
-        if existing["cnt"] > 0:
-            continue
+        if digest:
+            if digest == row["agenda_parsed_sha256"] or meeting_date < retry_since:
+                continue
+        else:
+            # Fetched before hashes were recorded: parse only if never parsed.
+            existing = conn.execute(
+                "SELECT COUNT(*) as cnt FROM review_events WHERE meeting_date = ? AND data_source = 'agenda_pdf'",
+                (meeting_date,),
+            ).fetchone()
+            if existing["cnt"] > 0:
+                continue
 
         pdf_path = PDF_DIR / Path(url).name
-        if not pdf_path.exists():
-            continue
-
-        items = parse_agenda_pdf(pdf_path, meeting_date)
-        if items:
+        try:
+            if not pdf_path.exists():
+                if not digest:
+                    continue
+                # Cron containers start empty, so a retry needs the file again.
+                pdf_path.parent.mkdir(parents=True, exist_ok=True)
+                pdf_path.write_bytes(fetch_pdf(url))
+            items = parse_agenda_pdf(pdf_path, meeting_date)
+            if not items:
+                problems.append(f"no agenda items recognised in {pdf_path.name}")
+                continue
             result = ingest_parsed_items(conn, items)
-            total_items += result["inserted"]
-            pdfs_parsed += 1
+            conn.execute(
+                "UPDATE meetings SET agenda_parsed_sha256 = ? WHERE meeting_date = ?",
+                (digest, meeting_date),
+            )
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            problems.append(f"could not parse {pdf_path.name}: {exc!r}")
+            continue
+        total_items += result["inserted"]
+        pdfs_parsed += 1
 
-    return {"source": "agenda_parser", "pdfs_parsed": pdfs_parsed, "items_inserted": total_items}
+    return {"source": "agenda_parser", "pdfs_parsed": pdfs_parsed,
+            "items_inserted": total_items, "problems": problems}

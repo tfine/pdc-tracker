@@ -5,6 +5,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from pdc.config import PDC_NEWS_URL
+from pdc.ingest.agenda_scraper import _BROWSER_HEADERS
 
 
 NEWS_URLS = [
@@ -14,12 +15,20 @@ NEWS_URLS = [
 ]
 
 
+def _known(conn, url: str | None, title: str) -> bool:
+    # The table has no unique constraint, so check before inserting.
+    return conn.execute(
+        "SELECT 1 FROM announcements WHERE COALESCE(source_url, '') = ? AND title = ?",
+        (url or "", title),
+    ).fetchone() is not None
+
+
 def scrape_news_page(conn: sqlite3.Connection) -> dict:
     """Scrape PDC news page for announcements."""
     soup = None
     for url in NEWS_URLS:
         try:
-            resp = httpx.get(url, timeout=30, follow_redirects=True)
+            resp = httpx.get(url, timeout=30, follow_redirects=True, headers=_BROWSER_HEADERS)
             resp.raise_for_status()
             soup = BeautifulSoup(resp.text, "lxml")
             break
@@ -27,7 +36,7 @@ def scrape_news_page(conn: sqlite3.Connection) -> dict:
             continue
 
     if soup is None:
-        return {"source": "announcements", "inserted": 0, "error": "No news page reachable"}
+        return {"source": "announcements", "inserted": 0, "problems": ["no news page reachable"]}
 
     inserted = 0
     # Look for news article links and summaries
@@ -52,8 +61,10 @@ def scrape_news_page(conn: sqlite3.Connection) -> dict:
         if not title:
             continue
 
+        if _known(conn, link, title):
+            continue
         conn.execute(
-            """INSERT OR IGNORE INTO announcements
+            """INSERT INTO announcements
                 (source, source_url, title, date_published, content_summary)
             VALUES ('pdc_website', ?, ?, ?, ?)""",
             (link, title, date_text, summary),
@@ -70,8 +81,10 @@ def scrape_news_page(conn: sqlite3.Connection) -> dict:
             continue
         url = href if href.startswith("http") else f"https://www.nyc.gov{href}"
 
+        if _known(conn, url, title):
+            continue
         conn.execute(
-            """INSERT OR IGNORE INTO announcements
+            """INSERT INTO announcements
                 (source, source_url, title)
             VALUES ('pdc_website', ?, ?)""",
             (url, title),

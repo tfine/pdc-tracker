@@ -4,16 +4,18 @@ Runs the full sync pipeline, detects changes, and fans out email alerts.
 """
 
 import sys
-from datetime import datetime
 
 from pdc.db import get_db
+from pdc.sync_log import run_step
 
 
 def run_sync():
     from pdc.ingest.socrata import sync_all
-    from pdc.ingest.agenda_scraper import sync_agendas
+    from pdc.ingest.agenda_scraper import sync_agendas, sync_minutes, sync_presentations
     from pdc.ingest.agenda_parser import sync_parse_agendas
     from pdc.ingest.announcements import scrape_news_page
+    from pdc.ingest.youtube import sync_youtube
+    from pdc.transform.linker import build_project_links
     from pdc.transform.matcher import match_agenda_to_api
 
     with get_db() as conn:
@@ -32,42 +34,20 @@ def run_sync():
             for r in conn.execute("SELECT meeting_date FROM meetings").fetchall()
         }
 
-        # 2. Run sync pipeline
-        log_id = conn.execute(
-            "INSERT INTO sync_log (source, started_at) VALUES (?, ?)",
-            ("cron_sync", datetime.utcnow().isoformat()),
-        ).lastrowid
-
-        try:
-            sync_all(conn, full=False)
-            sync_agendas(conn)
-            sync_parse_agendas(conn)
-            match_agenda_to_api(conn)
-            scrape_news_page(conn)
-
-            # Minutes/certificates
-            from pdc.ingest.agenda_scraper import sync_minutes
-            sync_minutes(conn)
-
-            # Presentations
-            from pdc.ingest.agenda_scraper import sync_presentations
-            sync_presentations(conn)
-
-            # YouTube
-            from pdc.ingest.youtube import sync_youtube
-            sync_youtube(conn)
-        except Exception as exc:
-            conn.execute(
-                "UPDATE sync_log SET completed_at = ?, status = 'failed', error_message = ? WHERE id = ?",
-                (datetime.utcnow().isoformat(), str(exc), log_id),
-            )
-            print(f"Sync failed: {exc}", file=sys.stderr)
-            raise
-
-        conn.execute(
-            "UPDATE sync_log SET completed_at = ?, status = 'completed' WHERE id = ?",
-            (datetime.utcnow().isoformat(), log_id),
-        )
+        # 2. Run sync pipeline. Steps are independent: one source being down
+        # must not stop the others.
+        steps = [
+            ("open_data", lambda: {"results": sync_all(conn, full=False)}),
+            ("agendas", lambda: sync_agendas(conn)),
+            ("agenda_parser", lambda: sync_parse_agendas(conn)),
+            ("matcher", lambda: match_agenda_to_api(conn)),
+            ("announcements", lambda: scrape_news_page(conn)),
+            ("minutes", lambda: sync_minutes(conn)),
+            ("presentations", lambda: sync_presentations(conn)),
+            ("youtube", lambda: sync_youtube(conn)),
+            ("project_links", lambda: build_project_links(conn)),
+        ]
+        failed = [name for name, step in steps if not run_step(conn, name, step)]
 
         # 3. Detect changes
         changes = []
@@ -125,6 +105,9 @@ def run_sync():
         else:
             print("No changes detected.")
 
+    return failed
+
 
 if __name__ == "__main__":
-    run_sync()
+    # A non-zero exit is what makes Railway show the run as failed.
+    sys.exit(1 if run_sync() else 0)
